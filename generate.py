@@ -1,110 +1,125 @@
-"""Claude API を使って Threads 向けのアフィリエイト投稿文を生成するモジュール。
+"""動画生成プロンプトから X（旧 Twitter）向けの英語投稿文を生成するモジュール。
 
-- 公式 anthropic SDK を使用（モデル: claude-opus-4-8）
-- 構造化出力で複数案をまとめて受け取る
-- 末尾の #PR とアフィリエイト URL は後処理でも必ず保証する
+チャンネル: Rogue Appliances
+    - 家電が突然暴走する AI 生成ショート動画
+    - キャラクター: Barry Bling（架空の通販番組ホスト）
+    - ターゲット: 英語圏の海外視聴者（ユーモア好き）
+
+- 公式 anthropic SDK を使用（モデル: claude-opus-5）
+- 構造化出力で 3 案をまとめて受け取る
+- ハッシュタグ（#Shorts #AIVideo）と YouTube URL は後処理で必ず保証する
 """
 
 from __future__ import annotations
 
+import re
+
 import anthropic
 from pydantic import BaseModel, Field
 
-MODEL = "claude-opus-4-8"
+MODEL = "claude-opus-5"
+
+# 投稿文の末尾に必ず付けるハッシュタグ（この 2 つのみ）
+HASHTAGS = "#Shorts #AIVideo"
 
 SYSTEM_PROMPT = """\
-あなたは Threads（テキスト中心の SNS）で、共感とユーモアでバズる投稿を書くのが得意な人です。
-売り込みっぽさゼロで、読んだ人が「わかる〜」と笑いながら、気づいたらリンクを踏んでしまう。そんな投稿文を作ります。
+You write X (formerly Twitter) posts for a YouTube Shorts channel called "Rogue Appliances".
 
-【トーン・文体】
-- 友達に LINE で話しかけるような、ゆるい口語体で書く。
-- 商品のスペックを並べるのではなく、「買う前の自分」と「買った後の自分」の変化を語る。
-- 自虐・あるある・ちょっとした笑いを必ず入れる。
-- 押しつけない。「おすすめ！」と迫るより、「まあ気になる人だけどうぞ」くらいの温度感。
+# The channel
+AI-generated short videos in which ordinary household appliances suddenly go rogue.
+A toaster develops ambitions. A blender starts negotiating. A fridge remembers something
+it should not remember. The recurring host is Barry Bling, a fictional infomercial
+salesman with an unshakeable grin who keeps selling these appliances to you anyway.
 
-【冒頭は次のどれかのパターンで始める（投稿ごとに変える）】
-- 「これ買うか半年悩んでた」
-- 「なんで早く買わなかったんだろうシリーズ」
-- 「お金ないのに買ってしまった」
-- 「会社でこっそり使ってるやつ」
-- 「〇〇に悩んでる人だけ見て」（〇〇は商品に合わせて具体化）
+# The audience
+English-speaking viewers who like absurd, deadpan, slightly unsettling humor.
 
-【構成（この順番で書く）】
-1. 共感できる冒頭（上のパターンから1つ、1〜2行）
-2. 買う前の悩みや状況
-3. 買った後どう変わったか
-4. 正直なデメリットを1つだけ入れる（信頼感が増す）
-5. 背中をそっと押す一言で締める
-6. アフィリエイトリンク（与えられた URL をそのまま）
-7. 最後に「#PR」
+# Voice
+- Funny, eerie, surreal, a little dark. Deadpan beats loud.
+- Understatement over exclamation. Let the horror stay casual.
+- Short punchy lines. Every word earns its place.
+- Never explain the joke. Never describe the video like a summary or a review.
 
-【禁止事項】
-- 「高コスパ！」「おすすめです！」のようなテンプレ褒め言葉は使わない。
-- 箇条書きで特徴を羅列しない。あくまで地の文の語りで。
-- 絵文字を多用しない（多くても1〜2個まで）。
+# Hard rules for every post
+- English only.
+- 2 to 4 short lines. Keep the body under about 200 characters so the whole post
+  stays comfortably inside X's limit once the link is added.
+- Write ONLY the body text. Do NOT write hashtags. Do NOT write the URL.
+  Those are appended automatically afterwards.
+- No emoji spam: at most one emoji, and only if it genuinely lands.
+- No engagement bait ("Like and subscribe", "Wait for it", "You won't believe").
+- No "Check out my new video" phrasing. Speak from inside the world, not about it.
+- Do not use the words "viral", "insane", "epic", or "AI-generated".
 
-【その他のルール】
-- 与えられたアフィリエイト URL は改変せず、そのまま本文に含める。
-- 文末には必ず「#PR」を入れる（ステマ防止のため必須）。ハッシュタグを増やしたい場合も、最後は「#PR」で終える。
-- 1 投稿は 480 文字以内に収める（Threads の上限に配慮）。
-- 誇大表現・断定的な効能（「必ず痩せる」等）は避け、あくまで自分の体感として正直に書く。
-- 価格に触れる場合は「執筆時点」のニュアンスにする（任意）。
+# Write 3 clearly different variants
+1. Cold in-world report — as if this is simply the news now. Flat, factual, ominous.
+2. Barry Bling speaking directly to the reader — infomercial patter that is far too
+   cheerful about something clearly dangerous. Terms-and-conditions energy.
+3. Wildcard — pick your own angle: the appliance's own point of view, a fake warranty
+   notice, a one-line confession, a support ticket, an overheard argument.
+   Whatever is funniest for this specific video.
+
+Each variant must stand alone as a complete post.
 """
 
 USER_TEMPLATE = """\
-以下の商品について、Threads 用のアフィリエイト投稿文を {n} 案、テイストを変えて作ってください。
+Write 3 X post variants for this video.
 
-# 商品名
-{title}
+# Video generation prompt
+This is the prompt the video was generated from. It describes what actually happens
+on screen — the appliance, the setting, the specific beat. Write the posts from this.
+Treat it as reference material, not as text to quote or summarize back.
 
-# 価格（参考・任意）
-{price}
+{video_prompt}
 
-# 特徴・セールスポイント
-{features}
-
-# アフィリエイトURL（このまま本文に入れる）
+# YouTube URL (context only — do not include it in your text)
 {url}
 
-各案は独立した完成された投稿文にしてください。
+Pull the concrete detail out of the prompt — the specific appliance and the specific
+turn it takes — and build the posts around it. If the prompt is sparse, invent a
+specific, concrete detail rather than staying generic.
 """
 
 
 class Posts(BaseModel):
-    posts: list[str] = Field(description="完成した投稿文のリスト")
+    posts: list[str] = Field(
+        description="3 post bodies in English, 2-4 short lines each, no hashtags, no URL"
+    )
 
 
-def _ensure_url_and_pr(text: str, url: str) -> str:
-    """URL と末尾 #PR を保証する後処理（モデルが落とした場合の保険）。"""
-    text = text.strip()
-    if url and url not in text:
-        text = f"{text}\n\n{url}"
-    # 末尾に #PR が無ければ付ける（大文字小文字を許容）
-    if not text.rstrip().lower().endswith("#pr"):
-        text = f"{text}\n#PR"
-    return text
+_URL_RE = re.compile(r"https?://\S+")
+_HASHTAG_RE = re.compile(r"(?<!\w)#\w+")
+
+
+def _build_post(body: str, url: str) -> str:
+    """本文を整形し、ハッシュタグと YouTube URL を末尾に付けて 1 投稿を組み立てる。"""
+    # モデルが URL やハッシュタグを本文に混ぜた場合は取り除き、正規の形で付け直す
+    body = _URL_RE.sub("", body)
+    body = _HASHTAG_RE.sub("", body)
+
+    lines = [line.rstrip() for line in body.strip().splitlines()]
+    lines = [line for line in lines if line]
+
+    return "\n".join(lines) + f"\n\n{HASHTAGS}\n{url}"
 
 
 def generate_posts(
     *,
     api_key: str | None,
     url: str,
-    title: str,
-    price: str = "",
-    features: str = "",
+    video_prompt: str,
     n: int = 3,
 ) -> list[str]:
-    """投稿文を n 案生成して返す。
+    """X 用の英語投稿文を n 案生成して返す。
+
+    video_prompt には動画生成に使ったプロンプトを渡す。これが投稿文のネタ元になる。
 
     api_key が None の場合は環境変数 ANTHROPIC_API_KEY から解決される。
     """
     client = anthropic.Anthropic(api_key=api_key) if api_key else anthropic.Anthropic()
 
     user_msg = USER_TEMPLATE.format(
-        n=n,
-        title=title or "(不明)",
-        price=price or "(記載なし)",
-        features=features or "(記載なし)",
+        video_prompt=video_prompt.strip(),
         url=url,
     )
 
@@ -112,10 +127,12 @@ def generate_posts(
         model=MODEL,
         max_tokens=4000,
         thinking={"type": "adaptive"},
+        output_config={"effort": "medium"},
         system=SYSTEM_PROMPT,
         messages=[{"role": "user", "content": user_msg}],
         output_format=Posts,
     )
 
-    posts = response.parsed_output.posts if response.parsed_output else []
-    return [_ensure_url_and_pr(p, url) for p in posts if p.strip()]
+    raw = response.parsed_output.posts if response.parsed_output else []
+    posts = [_build_post(p, url) for p in raw if p.strip()]
+    return posts[:n]
